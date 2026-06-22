@@ -58,6 +58,10 @@ body{font-family:'Inter',sans-serif;background:radial-gradient(ellipse at top le
 /* SETUP CARD */
 .setup-card{background:rgba(14,10,0,.8);border:1px solid var(--bord);border-radius:14px;padding:18px;margin-bottom:14px;position:relative;transition:border-color .2s}
 .setup-card:hover{border-color:rgba(0,191,255,.38)}
+.setup-card details summary{list-style:none;outline:none}
+.setup-card details summary::-webkit-details-marker{display:none}
+.setup-card details summary::before{content:'▸ ';color:#33CCFF}
+.setup-card details[open] summary::before{content:'▾ '}
 /* BADGES */
 .badge-scalp{background:rgba(0,191,255,.12);color:#00BFFF;border:1px solid rgba(0,191,255,.3);padding:2px 7px;border-radius:4px;font-size:10px;font-weight:700;display:inline-block}
 .badge-intra{background:rgba(0,191,255,.12);color:#33CCFF;border:1px solid rgba(0,191,255,.3);padding:2px 7px;border-radius:4px;font-size:10px;font-weight:700;display:inline-block}
@@ -1063,6 +1067,10 @@ const TF_SL_MIN   = { M1:4,   M5:7,   M15:12,  H1:20,  H4:38,  D1:65,  W1:130 };
 // Minimum R:R per TF (enforced — TP extended if needed)
 const TF_MIN_RR   = { M1:1.5, M5:1.8, M15:2.0, H1:2.0, H4:2.5, D1:2.5, W1:3.0 };
 
+// Masa berlaku (kadaluarsa) setup per TF, dalam ms — mengikuti karakter candle masing-masing TF
+// Setup terkunci & valid sampai TP1/SL kena ATAU waktu ini habis (mana lebih dulu)
+const TF_EXPIRY = { M1:15*60000, M5:60*60000, M15:3*3600000, H1:12*3600000, H4:2*86400000, D1:7*86400000, W1:30*86400000 };
+
 function getTDKey(){ return TD_KEYS[(TD_IDX++) % TD_KEYS.length]; }
 
 /* ══════════════════════════════════════════════
@@ -1484,7 +1492,32 @@ function generateSetup(tf){
     tfDetail:TF_DETAIL[tf]||tf,
     fund:'Gold — Safe Haven / USD Inverse / FOMC Sensitive / Geopolitical Hedge',
     timestamp:nowStamp(),
+    createdAt:Date.now(),
+    expiresAt:Date.now()+(TF_EXPIRY[tf]||3*3600000),
   };
+}
+
+// Cek apakah setup sudah kadaluarsa berdasarkan waktu (terlepas dari TP/SL)
+function isSetupExpired(s){
+  return !!(s && s.expiresAt && Date.now()>=s.expiresAt);
+}
+
+// Sisa waktu valid setup, format singkat "Xj Ym" / "Xm Yd" dst
+function fmtTimeLeft(ms){
+  if(ms<=0) return 'Habis';
+  const sec=Math.floor(ms/1000), min=Math.floor(sec/60), hr=Math.floor(min/60), day=Math.floor(hr/24);
+  if(day>0)  return `${day}h ${hr%24}j`;
+  if(hr>0)   return `${hr}j ${min%60}m`;
+  return `${min}m`;
+}
+
+// Status sinyal: apakah harga sudah masuk area trade (AKTIF) atau masih menunggu entry (TUNGGU ZONA)
+function getSignalState(s){
+  if(!s||!STATE.price) return {key:'WAIT', label:'⏳ TUNGGU ZONA', color:'var(--warn)'};
+  const p=STATE.price, {isBuyOrder,entry}=s;
+  const inZone=isBuyOrder ? p>=entry : p<=entry;
+  if(inZone) return {key:'ACTIVE', label:'🟢 SIGNAL AKTIF', color:'var(--success)'};
+  return {key:'WAIT', label:'🟡 TUNGGU ZONA', color:'var(--warn)'};
 }
 
 function calcConf(an, price, isBuyOrder){
@@ -1506,7 +1539,9 @@ function buildBasis(tf, isBuyOrder, an){
 }
 
 function shouldUnlock(s){
-  if(!s||!STATE.price) return false;
+  if(!s) return false;
+  if(isSetupExpired(s)) return 'Expired ⌛';
+  if(!STATE.price) return false;
   const p=STATE.price, {isBuyOrder,tp1,sl}=s;
   if(isBuyOrder  && p>=tp1) return 'TP1 Hit ✅';
   if(!isBuyOrder && p<=tp1) return 'TP1 Hit ✅';
@@ -1603,7 +1638,14 @@ async function saveSetupsToFB(){ if(STATE.firebaseOk) await fbSet('activeSetups'
 async function loadSetupsFromFB(){
   if(!STATE.firebaseOk) return;
   const d=await fbGet('activeSetups');
-  if(d && typeof d==='object') Object.keys(d).forEach(tf=>{ if(!STATE.setups[tf]) STATE.setups[tf]=d[tf]; });
+  if(d && typeof d==='object') Object.keys(d).forEach(tf=>{
+    if(!STATE.setups[tf]){
+      const s=d[tf];
+      // Setup lama (sebelum fitur kadaluarsa) belum punya expiresAt — beri default agar tetap diatur sistem
+      if(s && !s.expiresAt) s.expiresAt=(s.createdAt||Date.now())+(TF_EXPIRY[tf]||3*3600000);
+      STATE.setups[tf]=s;
+    }
+  });
 }
 async function saveHistoryToFB(s){ if(STATE.firebaseOk) await fbPatch('priceHistory',{[`h_${Date.now()}`]:s}); }
 
@@ -1720,7 +1762,8 @@ async function fetchAndGen(tf, page){
   if(!STATE.setups[tf]||shouldUnlock(STATE.setups[tf])){
     const r=shouldUnlock(STATE.setups[tf]);
     if(r && STATE.setups[tf]){
-      const arc={...STATE.setups[tf], status:r.includes('SL')?'SL HIT':'TP1 HIT', locked:false};
+      const st=r.includes('SL')?'SL HIT':r.includes('TP1')?'TP1 HIT':'EXPIRED';
+      const arc={...STATE.setups[tf], status:st, locked:false};
       STATE.history.unshift(arc); saveHistoryToFB(arc);
     }
     const s=generateSetup(tf);
@@ -1770,26 +1813,21 @@ function renderDashboard(){
       <div style="font-size:11px;margin-bottom:6px;color:#555">⏳ ${lbl}</div>
       <div style="font-size:10px">Loading TwelveData candles...</div></div>`;
     const bc=s.isBuyOrder?'var(--success)':'var(--danger)';
+    const sig=getSignalState(s);
+    const timeLeft=s.expiresAt?fmtTimeLeft(s.expiresAt-Date.now()):'—';
     return `<div class="glass" style="padding:16px">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
         ${typeBadge(s.type)}<span style="font-size:11px;font-weight:700;color:${bc}">${s.orderType}</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <span style="font-size:10px;font-weight:700;color:${sig.color}">${sig.label}</span>
+        <span style="font-size:9px;color:var(--warn)">⏱ ${timeLeft}</span>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;margin-bottom:10px">
         <div><div style="font-size:9px;color:#002244;margin-bottom:2px">ENTRY</div><div style="font-size:13px;font-weight:700">${s.entry}</div></div>
         <div><div style="font-size:9px;color:#002244;margin-bottom:2px">SL</div><div style="font-size:13px;font-weight:700;color:var(--danger)">${s.sl}</div></div>
         <div><div style="font-size:9px;color:#002244;margin-bottom:2px">TP1</div><div style="font-size:13px;font-weight:700;color:var(--success)">${s.tp1}</div></div>
-        <div><div style="font-size:9px;color:#002244;margin-bottom:2px">TP2</div><div style="font-size:13px;font-weight:700;color:var(--success)">${s.tp2}</div></div>
         <div><div style="font-size:9px;color:#002244;margin-bottom:2px">R:R</div><div style="font-size:12px;font-weight:700;color:#33CCFF">1:${s.rr1}</div></div>
-        <div><div style="font-size:9px;color:#002244;margin-bottom:2px">ATR</div><div style="font-size:12px;font-weight:700;color:#666">${s.atr}pts</div></div>
-      </div>
-      <div style="background:rgba(0,191,255,.05);border:1px solid rgba(0,191,255,.15);border-radius:7px;padding:7px 9px;margin-bottom:8px">
-        <div style="font-size:8px;color:#33CCFF;font-weight:700;letter-spacing:1px;margin-bottom:4px">🎯 TRAILING STOP</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;font-size:10px">
-          <div><span style="color:#003355">BE: </span><span style="font-weight:700;color:#00BFFF">${s.be}</span></div>
-          <div><span style="color:#003355">Start: </span><span style="font-weight:700;color:#33CCFF">${s.trailStart}</span></div>
-          <div><span style="color:#003355">Step: </span><span style="font-weight:700;color:#33CCFF">${s.trailStep}pts</span></div>
-          <div><span style="color:#003355">Lock: </span><span style="font-weight:700;color:#33CCFF">${s.trailStop50}</span></div>
-        </div>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between">
         <span style="font-size:11px;font-weight:700;color:${s.conf>=85?'var(--success)':'#00BFFF'}">${s.conf}% Conf</span>
@@ -1880,13 +1918,13 @@ function renderSetupsPage(page, tfs){
       </div>
     </div>
     <div style="background:rgba(0,191,255,.04);border:1px solid rgba(0,191,255,.12);border-radius:9px;padding:9px 13px;margin-bottom:16px">
-      <div style="font-size:10px;font-weight:700;color:#33CCFF;margin-bottom:2px">🔒 Locked Setup — Real OHLCV Candles (TwelveData) · Trailing Stop on All Setups</div>
-      <div style="font-size:10px;color:#003366">SL = ATR(14) real × multiplier TF. TP minimum R:R enforced. Setup baru hanya saat TP1 hit · SL hit · CHoCH.</div>
+      <div style="font-size:10px;font-weight:700;color:#33CCFF;margin-bottom:2px">🔒 Setup Terkunci — Real OHLCV Candles (TwelveData)</div>
+      <div style="font-size:10px;color:#003366">SL = ATR(14) real × multiplier TF. Setup terkunci sampai TP1 hit, SL hit, atau masa berlaku kadaluarsa — lalu otomatis diganti setup baru.</div>
     </div>
     ${cards}`;
 }
 
-/* ─── SETUP CARD ─── */
+/* ─── SETUP CARD (komprehensif) ─── */
 function renderSetupCard(s, tf){
   if(!s){
     const an=STATE.analysis[tf];
@@ -1902,10 +1940,12 @@ function renderSetupCard(s, tf){
   const bgFill=s.isBuyOrder?'rgba(0,255,136,.05)':'rgba(255,77,109,.05)';
   const confCol=s.conf>=85?'var(--success)':s.conf>=72?'#00BFFF':'var(--warn)';
   const isLimit=s.orderType.includes('LIMIT');
-  const mgmt=getMgmtStage(s);
-  const mgmtBg={WAIT:'rgba(0,191,255,.04)',TRADE:'rgba(0,255,136,.06)',BE:'rgba(0,191,255,.1)',TRAIL:'rgba(0,191,255,.08)'};
-  const mgmtBd={WAIT:'rgba(0,191,255,.1)',TRADE:'rgba(0,255,136,.2)',BE:'rgba(0,191,255,.3)',TRAIL:'rgba(0,191,255,.25)'};
+  const sig=getSignalState(s);
+  const expired=isSetupExpired(s);
+  const timeLeft=s.expiresAt?fmtTimeLeft(s.expiresAt-Date.now()):'—';
   const dsCol=s.dataSource==='LIVE'?'var(--success)':'var(--warn)';
+  const an=STATE.analysis[tf];
+  const mgmt=getMgmtStage(s);
 
   return `<div class="setup-card">
     <!-- Header -->
@@ -1914,19 +1954,16 @@ function renderSetupCard(s, tf){
         <span style="font-size:15px;font-weight:700">XAUUSD</span>
         ${typeBadge(s.type)}
         <span style="font-size:10px;font-weight:700;color:#777">— ${s.tf}</span>
-        <span class="${s.status==='ACTIVE'?'pill-active':s.status.includes('TP')?'pill-hit':'pill-exp'}">${s.status}</span>
-        <span style="font-size:9px;padding:1px 6px;border-radius:3px;font-weight:700;background:rgba(0,0,0,.3);color:${dsCol};border:1px solid ${dsCol}40">⚡ ${s.dataSource}</span>
-        ${s.locked?`<span style="font-size:9px;color:var(--success);font-weight:700">🔒 LOCKED</span>`:''}
+        <span style="font-size:10px;font-weight:700;color:${sig.color}">${sig.label}</span>
       </div>
-      <span style="font-size:10px;color:#002244">${s.timestamp}</span>
+      <span style="font-size:9px;padding:1px 6px;border-radius:3px;font-weight:700;background:rgba(0,0,0,.3);color:var(--warn);border:1px solid rgba(51,204,255,.3)">⏱ ${expired?'Kadaluarsa':timeLeft}</span>
     </div>
-    <div style="font-size:10px;color:#003355;font-style:italic;margin-bottom:14px">${s.tfDetail}</div>
 
     <!-- Order type banner -->
     <div style="background:${bgFill};border:1px solid ${bgBord};border-radius:10px;padding:12px 14px;margin-bottom:14px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
       <div>
         <div style="font-size:22px;font-weight:900;color:${bc};font-family:'Rajdhani',sans-serif;letter-spacing:1px">${s.isBuyOrder?'▲':'▼'} ${s.orderType}</div>
-        <div style="font-size:10px;color:#666;margin-top:3px">Trend: <span style="color:${bc};font-weight:700">${s.trend}</span> · ${isLimit?'Wait for pullback to entry':'Enter on price break'}</div>
+        <div style="font-size:10px;color:#666;margin-top:3px">${s.trend} · ${isLimit?'Tunggu pullback':'Breakout entry'}</div>
       </div>
       <div style="text-align:right">
         <div style="font-size:9px;color:#002244">Confidence</div>
@@ -1934,57 +1971,76 @@ function renderSetupCard(s, tf){
       </div>
     </div>
 
-    <!-- Entry / SL / TP grid -->
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px 12px;margin-bottom:14px">
-      <div><div style="font-size:9px;color:#002244;font-weight:600;letter-spacing:.5px;text-transform:uppercase;margin-bottom:3px">${isLimit?'Limit Entry':'Stop Entry'}</div><div style="font-size:16px;font-weight:700">${s.entry}</div></div>
-      <div><div style="font-size:9px;color:#002244;font-weight:600;letter-spacing:.5px;text-transform:uppercase;margin-bottom:3px">Stop Loss</div><div style="font-size:16px;font-weight:700;color:var(--danger)">${s.sl}</div><div style="font-size:9px;color:#002244">ATR: ${s.atr}pts</div></div>
-      <div><div style="font-size:9px;color:#002244;font-weight:600;letter-spacing:.5px;text-transform:uppercase;margin-bottom:3px">ATR(14) Real</div><div style="font-size:16px;font-weight:700;color:#33CCFF">${s.atr} pts</div></div>
+    <!-- Entry / SL grid -->
+    <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px">
+      <div style="background:rgba(0,191,255,.05);border:1px solid rgba(0,191,255,.12);border-radius:8px;padding:10px 12px">
+        <div style="font-size:9px;color:#002244;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:4px">${isLimit?'Limit Entry':'Stop Entry'}</div>
+        <div style="font-size:18px;font-weight:700;margin-bottom:3px">${s.entry}</div>
+        <div style="font-size:9px;color:#666">${isLimit?'Tunggu harga turun ke level ini':'Harga naik menembus level ini'}</div>
+      </div>
+      <div style="background:rgba(255,77,109,.05);border:1px solid rgba(255,77,109,.12);border-radius:8px;padding:10px 12px">
+        <div style="font-size:9px;color:#002244;font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:4px">Stop Loss</div>
+        <div style="font-size:18px;font-weight:700;color:var(--danger);margin-bottom:3px">${s.sl}</div>
+        <div style="font-size:9px;color:#666">Risk: ${(Math.abs(s.entry-s.sl)).toFixed(0)}pts</div>
+      </div>
     </div>
 
-    <!-- TP Block -->
-    <div class="tp-block" style="margin-bottom:10px">
-      <div style="font-size:9px;font-weight:700;color:var(--success);letter-spacing:1.5px;text-transform:uppercase;margin-bottom:10px">🎯 Take Profit Targets</div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 16px">
+    <!-- Take Profit Targets (TP1 & TP2 JELAS) -->
+    <div style="background:linear-gradient(135deg,rgba(0,255,136,.05),rgba(0,255,136,.01));border:1px solid rgba(0,255,136,.15);border-radius:10px;padding:12px 14px;margin-bottom:14px">
+      <div style="font-size:10px;font-weight:700;color:var(--success);letter-spacing:1px;text-transform:uppercase;margin-bottom:10px">🎯 Take Profit Targets</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
         <div>
-          <div style="font-size:9px;color:#002244;font-weight:600;letter-spacing:.5px;text-transform:uppercase;margin-bottom:3px">TP1 (Primary)</div>
-          <div style="font-size:18px;font-weight:700;color:var(--success)">${s.tp1}</div>
-          <div style="font-size:9px;color:#002244">R:R = 1 : <span style="color:var(--success);font-weight:700">${s.rr1}</span></div>
+          <div style="font-size:9px;color:#002244;font-weight:700;text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">TP1 (Target Utama)</div>
+          <div style="font-size:19px;font-weight:700;color:var(--success);margin-bottom:2px">${s.tp1}</div>
+          <div style="font-size:10px;color:#666">Profit: ${(Math.abs(s.tp1-s.entry)).toFixed(0)}pts</div>
+          <div style="font-size:10px;color:var(--success);font-weight:700">R:R 1:${s.rr1}</div>
         </div>
         <div>
-          <div style="font-size:9px;color:#002244;font-weight:600;letter-spacing:.5px;text-transform:uppercase;margin-bottom:3px">TP2 (Extended)</div>
-          <div style="font-size:18px;font-weight:700;color:var(--success)">${s.tp2}</div>
-          <div style="font-size:9px;color:#002244">R:R = 1 : <span style="color:var(--success);font-weight:700">${s.rr2}</span></div>
+          <div style="font-size:9px;color:#002244;font-weight:700;text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">TP2 (Lanjutan)</div>
+          <div style="font-size:19px;font-weight:700;color:var(--success);margin-bottom:2px">${s.tp2}</div>
+          <div style="font-size:10px;color:#666">Profit: ${(Math.abs(s.tp2-s.entry)).toFixed(0)}pts</div>
+          <div style="font-size:10px;color:var(--success);font-weight:700">R:R 1:${s.rr2}</div>
         </div>
       </div>
     </div>
 
-    <!-- Trade Management Banner -->
-    <div style="background:${mgmtBg[mgmt.stage]||mgmtBg.WAIT};border:1px solid ${mgmtBd[mgmt.stage]||mgmtBd.WAIT};border-radius:9px;padding:10px 13px;margin-bottom:10px">
-      <div style="font-size:9px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;margin-bottom:5px;color:${mgmt.color}">Trade Management Status</div>
-      <div style="font-size:12px;font-weight:600;color:${mgmt.color}">${mgmt.msg}</div>
-    </div>
-
-    <!-- Trailing Stop Block -->
-    <div class="trail-block" style="margin-bottom:10px">
-      <div class="t-head">🎯 Trailing Stop Management</div>
-      <div class="trail-grid">
-        <div class="trail-item"><div class="tl">Break Even</div><div class="tv" style="color:#00BFFF">${s.be}</div><div style="font-size:8px;color:#003355;margin-top:2px">Move SL to entry</div></div>
-        <div class="trail-item"><div class="tl">Trail Start</div><div class="tv" style="color:#33CCFF">${s.trailStart}</div><div style="font-size:8px;color:#003355;margin-top:2px">Begin trailing SL</div></div>
-        <div class="trail-item"><div class="tl">Trail Step</div><div class="tv" style="color:#33CCFF">${s.trailStep} pts</div><div style="font-size:8px;color:#003355;margin-top:2px">Per price move</div></div>
-        <div class="trail-item"><div class="tl">Trail Lock (50%)</div><div class="tv" style="color:#33CCFF">${s.trailStop50}</div><div style="font-size:8px;color:#003355;margin-top:2px">SL lock @ 50% TP</div></div>
+    <!-- Trailing Stop (TAMPIL SAAT SIGNAL AKTIF) -->
+    ${sig.key==='ACTIVE'?`
+    <div style="background:rgba(0,191,255,.08);border:1px solid rgba(0,191,255,.25);border-radius:10px;padding:12px 14px;margin-bottom:14px">
+      <div style="font-size:10px;font-weight:700;color:#33CCFF;letter-spacing:1px;text-transform:uppercase;margin-bottom:10px">🎯 Trailing Stop (Signal Aktif)</div>
+      <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px">
+        <div><div style="font-size:9px;color:#003355;font-weight:600">Break Even</div><div style="font-size:14px;font-weight:700;color:#00BFFF">${s.be}</div><div style="font-size:8px;color:#003355">Geser SL ke entry</div></div>
+        <div><div style="font-size:9px;color:#003355;font-weight:600">Trail Start</div><div style="font-size:14px;font-weight:700;color:#33CCFF">${s.trailStart}</div><div style="font-size:8px;color:#003355">Mulai trailing</div></div>
+        <div><div style="font-size:9px;color:#003355;font-weight:600">Trail Step</div><div style="font-size:14px;font-weight:700;color:#33CCFF">${s.trailStep} pts</div><div style="font-size:8px;color:#003355">Per candle move</div></div>
+        <div><div style="font-size:9px;color:#003355;font-weight:600">Trail Lock (50%)</div><div style="font-size:14px;font-weight:700;color:#33CCFF">${s.trailStop50}</div><div style="font-size:8px;color:#003355">Lock SL @ 50% TP</div></div>
       </div>
     </div>
+    `:''}
 
-    <!-- Technical Basis -->
-    <div style="background:rgba(0,191,255,.03);border:1px solid rgba(0,191,255,.07);border-radius:8px;padding:10px 12px;margin-bottom:10px">
-      <div style="font-size:9px;color:#002244;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;margin-bottom:5px">Technical Basis — ${s.tf} SMC</div>
-      <div style="font-size:11px;color:#777;line-height:1.7">${s.basis}</div>
-      <div style="font-size:10px;color:#002244;margin-top:4px">${s.fund}</div>
-    </div>
+    <!-- Indikator Entry Teknikal -->
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:10px;color:#33CCFF;font-weight:700;letter-spacing:.5px;padding:8px;background:rgba(0,191,255,.04);border-radius:6px">📊 Indikator Entry & Teknikal</summary>
+      <div style="margin-top:10px;padding:10px;background:rgba(0,191,255,.03);border-radius:8px">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;font-size:10px">
+          <div><span style="color:#002244;font-weight:600">EMA 200</span><div style="font-weight:700;color:${s.isBuyOrder && STATE.price>s.ema200?'var(--success)':!s.isBuyOrder && STATE.price<s.ema200?'var(--success)':'var(--danger)'}">${s.ema200}</span></div>
+          <div><span style="color:#002244;font-weight:600">ATR(14)</span><div style="font-weight:700;color:#33CCFF">${s.atr} pts</div></div>
+          <div><span style="color:#002244;font-weight:600">Swing High</span><div style="font-weight:700;color:var(--success)">${s.swingHigh}</div></div>
+          <div><span style="color:#002244;font-weight:600">Swing Low</span><div style="font-weight:700;color:var(--danger)">${s.swingLow}</div></div>
+          <div><span style="color:#002244;font-weight:600">Fib 0.618 (OTE)</span><div style="font-weight:700;color:#00BFFF">${s.fib618}</div></div>
+          <div><span style="color:#002244;font-weight:600">Fib 0.382</span><div style="font-weight:700;color:#00BFFF">${s.fib382}</div></div>
+          <div><span style="color:#002244;font-weight:600">Fib 0.500 (EQ)</span><div style="font-weight:700;color:#00BFFF">${s.fib500}</div></div>
+          <div><span style="color:#002244;font-weight:600">ATR Volatilitas</span><div style="font-weight:700;color:${s.atr>150?'var(--danger)':s.atr>100?'var(--warn)':'var(--success)'}">${s.atr>150?'HIGH':s.atr>100?'MEDIUM':'LOW'}</div></div>
+          ${s.bullOB?`<div><span style="color:#002244;font-weight:600">Bull OB</span><div style="font-weight:700;color:var(--success)">${s.bullOB.low} - ${s.bullOB.high}</div></div>`:''}
+          ${s.bearOB?`<div><span style="color:#002244;font-weight:600">Bear OB</span><div style="font-weight:700;color:var(--danger)">${s.bearOB.low} - ${s.bearOB.high}</div></div>`:''}
+          ${s.fvg?`<div><span style="color:#002244;font-weight:600">FVG ${s.fvg.type.toUpperCase()}</span><div style="font-weight:700;color:var(--warn)">${s.fvg.low} - ${s.fvg.high}</div></div>`:''}
+        </div>
+        <div style="font-size:9px;color:#777;line-height:1.6;margin-top:10px">${s.basis}</div>
+      </div>
+    </details>
 
     <!-- Footer -->
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:7px">
-      <span style="font-size:10px;color:#002244">🔒 Locked · ${s.timestamp}</span>
+      <span style="font-size:9px;color:#002244">🔒 Terkunci · ${expired?'Kadaluarsa':timeLeft} · <span style="color:${dsCol};font-weight:700">${s.dataSource}</span> · ${s.timestamp}</span>
       <button class="btn-gold btn-sm" onclick="copySetup('${s.tf}')">📋 Copy Setup</button>
     </div>
   </div>`;
@@ -2248,7 +2304,8 @@ async function autoUpdate(){
   for(const [tf,setup] of Object.entries(STATE.setups)){
     const r=shouldUnlock(setup);
     if(r){
-      STATE.history.unshift({...setup, status:r.includes('SL')?'SL HIT':'TP1 HIT', locked:false});
+      const st=r.includes('SL')?'SL HIT':r.includes('TP1')?'TP1 HIT':'EXPIRED';
+      STATE.history.unshift({...setup, status:st, locked:false});
       saveHistoryToFB(STATE.history[0]);
       if(STATE.analysis[tf]){
         STATE.analysis[tf].price=STATE.price;
